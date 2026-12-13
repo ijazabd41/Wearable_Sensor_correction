@@ -6,7 +6,7 @@ The implemented approach keeps a trained 1D CNN frozen, searches 24 physically v
 
 ## Main finding
 
-Mixture fitting is useful in some rotated DSADS conditions, but it is not a universal safeguard. In the final paired evaluation, mixture correction with rejection reached 0.4953 macro-F1 on `DSADS/grid_70`, compared with 0.3846 for fixed matching with rejection. In the unrotated `DSADS/none_90` condition, however, it fell to 0.4686, below fixed matching (0.5831) and no correction (0.6345). Robust training remained the strongest option in most displaced conditions.
+With rejection enabled for both methods, mixture fitting gained 0.1106 macro-F1 over fixed matching on DSADS/grid_70 (95% participant-bootstrap interval 0.0129 to 0.2125). On DSADS/none_90 it lost 0.1146 (interval −0.2073 to −0.0218). These paired estimates come from [ci.csv](results/final_eval/ci.csv). The complete final episode and summary files are unavailable. Section 9 of the report describes how the modular code differs from the original notebook.
 
 ## Repository contents
 
