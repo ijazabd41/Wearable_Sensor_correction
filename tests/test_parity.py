@@ -46,10 +46,13 @@ class Parity(unittest.TestCase):
         weights = np.ones(1)
         costs = [(x, weights) for x in [10, 1] + [3] * 22]
         prefix = "wearable_sensor_correction.correction."
-        with patch(prefix + "_costs", return_value=(ev.Rn, costs)), patch(
-            prefix + "fit_mixture", side_effect=[(weights, 20), (weights, 12)]
+        with (
+            patch(prefix + "_costs", return_value=(ev.Rn, costs)),
+            patch(prefix + "fit_mixture", side_effect=[(weights, 20), (weights, 12)]),
         ):
-            d = search_correction(w, w, B, np.ones(27), CorrectionThresholds(0, 0, 0, 2))
+            d = search_correction(
+                w, w, B, np.ones(27), CorrectionThresholds(0, 0, 0, 2)
+            )
         self.assertEqual(d.candidate_index, 1)
         self.assertEqual(d.verification_cost, 12)
 

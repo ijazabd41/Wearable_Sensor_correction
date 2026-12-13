@@ -39,19 +39,20 @@ def main() -> None:
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
 
-    fold_files = sorted(args.results_dir.glob("*.pkl"))
+    csv_file = args.results_dir / "episodes.csv"
     expected = {"dsads": 8, "realdisp": 5}
     found = {
         dataset: len(list(args.results_dir.glob(f"{dataset}_*.pkl")))
         for dataset in expected
     }
     for dataset, count in found.items():
-        if count != expected[dataset]:
+        if not csv_file.exists() and count != expected[dataset]:
             print(
                 f"WARNING: {dataset} has {count}/{expected[dataset]} supplied fold files; "
                 "the table below summarizes only the available folds."
             )
-    summary = participant_summary(load_fold_outputs(args.results_dir))
+    episodes = pd.read_csv(csv_file, float_precision="round_trip") if csv_file.exists() else load_fold_outputs(args.results_dir)
+    summary = participant_summary(episodes)
     table = summary[summary["name"].isin(DISPLAY_METHODS)].pivot(
         index=["ds", "case"], columns="name", values="f1"
     )

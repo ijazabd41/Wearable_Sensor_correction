@@ -39,7 +39,7 @@ python -m unittest discover -s tests -v
 python scripts/summarize_results.py --results-dir results/final_eval
 ```
 
-The summary command reads the saved fold-level pickles and prints participant-aggregated macro-F1 values. It warns when the supplied archive contains only a subset of folds; the report's committed CSVs remain the source for the complete paired comparisons. The command does not retrain models.
+The summary command uses the full episode CSV when present and warns about missing folds if it falls back to pickles. Run `python scripts/replay_pilots.py` to check the notebook’s printed pilot results. Neither command retrains models.
 
 ## Train from processed windows
 
