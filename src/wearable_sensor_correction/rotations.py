@@ -13,7 +13,7 @@ def proper_axis_rotations() -> np.ndarray:
     matrices: list[np.ndarray] = []
     for order in permutations(range(3)):
         permutation = np.eye(3)[list(order)]
-        for signs in product((-1.0, 1.0), repeat=3):
+        for signs in product((1.0, -1.0), repeat=3):
             candidate = np.diag(signs) @ permutation
             if np.isclose(np.linalg.det(candidate), 1.0):
                 matrices.append(candidate)

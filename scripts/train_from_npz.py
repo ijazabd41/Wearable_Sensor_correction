@@ -1,21 +1,9 @@
-from __future__ import annotations
-
-import argparse
-import json
-import random
+import argparse, copy, json
 from pathlib import Path
-
 import numpy as np
 import torch
-from sklearn.metrics import f1_score
 from torch import nn
-from torch.utils.data import DataLoader, TensorDataset
-
-from wearable_sensor_correction.model import (
-    ActivityCNN,
-    invariant_features,
-    random_rotation_augmentation,
-)
+from wearable_sensor_correction.model import CNN, invariant, rotate, predict, mf1
 
 
 def parse_args() -> argparse.Namespace:
@@ -24,7 +12,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--folds", type=Path, default=Path("folds.json"))
     parser.add_argument("--dataset", choices=("dsads", "realdisp"), required=True)
     parser.add_argument("--fold", type=int, required=True)
-    parser.add_argument("--variant", choices=("plain", "rotaug", "invariant"), default="plain")
+    parser.add_argument(
+        "--variant", choices=("plain", "rotaug", "invariant"), default="plain"
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--epochs", type=int, default=200)
     parser.add_argument("--patience", type=int, default=30)
@@ -32,90 +22,104 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def set_seed(seed: int) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
+def train(ds, fold, seed, kind, data, F, output, epochs=200, patience=30):
+    dev_ = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if output.exists():
+        raise FileExistsError(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+    np.random.seed(seed)
+    d = np.load(data)
+    X = torch.tensor(d["X" if "X" in d else "x"], dtype=torch.float32, device=dev_)
+    y = d["y"]
+    sub = d["subject"]
+    lags = (1, 5, 10) if ds == "realdisp" else (1, 3, 5)
+    sp = F[ds][fold]
+    tr, dv, te = [np.flatnonzero(np.isin(sub, sp[k])) for k in ("train", "dev", "test")]
+    prep = (lambda x: invariant(x, lags)) if kind == "invariant" else (lambda x: x)
+    base = prep(X[tr])
+    mean, std = base.mean((0, 1)), base.std((0, 1)) + 1e-6
+    norm = lambda x: (prep(x) - mean) / std
 
+    Xdv = X[dv]
+    if kind == "rotaug":
+        g = np.random.default_rng(123)
+        Xdv = rotate(Xdv, torch.tensor(g.integers(0, 24, len(dv)), device=dev_))
+    Xdv = norm(Xdv)
 
-def transform(values: np.ndarray, variant: str, dataset: str) -> np.ndarray:
-    if variant != "invariant":
-        return values.astype(np.float32)
-    lags = (1, 3, 5) if dataset == "dsads" else (1, 5, 10)
-    return invariant_features(values, lags)
-
-
-def main() -> None:
-    args = parse_args()
-    set_seed(args.seed)
-    arrays = np.load(args.data)
-    x, y, subject = arrays["x"], arrays["y"].astype(int), arrays["subject"].astype(int)
-    folds = json.loads(args.folds.read_text(encoding="utf-8"))[args.dataset]
-    split = folds[args.fold]
-    masks = {name: np.isin(subject, participants) for name, participants in split.items()}
-
-    raw_train = x[masks["train"]]
-    if args.variant == "rotaug":
-        raw_train = random_rotation_augmentation(raw_train, np.random.default_rng(args.seed))
-    mean = raw_train.mean(axis=(0, 1), keepdims=True)
-    std = raw_train.std(axis=(0, 1), keepdims=True).clip(min=1e-6)
-    x_train = (raw_train - mean) / std
-    x_dev_raw = x[masks["dev"]]
-    x_dev = (x_dev_raw - mean) / std
-    x_train = transform(x_train, args.variant, args.dataset)
-    x_dev = transform(x_dev, args.variant, args.dataset)
-    y_train, y_dev = y[masks["train"]], y[masks["dev"]]
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    classes = int(y.max()) + 1
-    model = ActivityCNN(x_train.shape[-1], classes).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3, weight_decay=1e-4)
-    loss_fn = nn.CrossEntropyLoss()
-    loader = DataLoader(
-        TensorDataset(torch.from_numpy(x_train), torch.from_numpy(y_train)),
-        batch_size=128,
-        shuffle=True,
-    )
-
-    best_score, best_state, stale = -1.0, None, 0
-    for epoch in range(args.epochs):
+    n = int(y.max()) + 1
+    model = CNN(base.shape[-1], n).to(dev_)
+    opt = torch.optim.Adam(model.parameters(), lr=1e-3, weight_decay=1e-4)
+    Y = torch.tensor(y, dtype=torch.long, device=dev_)
+    best, wait, state = -1, 0, None
+    for epoch in range(epochs):
         model.train()
-        for batch_x, batch_y in loader:
-            optimizer.zero_grad()
-            loss = loss_fn(model(batch_x.to(device)), batch_y.to(device))
+        for b in torch.tensor(np.random.permutation(tr), device=dev_).split(128):
+            if len(b) < 2:
+                continue
+            x = X[b]
+            if kind == "rotaug":
+                x = rotate(x, torch.randint(0, 24, (len(b),), device=dev_))
+            loss = nn.functional.cross_entropy(model(norm(x)), Y[b])
+            opt.zero_grad()
             loss.backward()
-            optimizer.step()
-        model.eval()
-        with torch.no_grad():
-            predictions = model(torch.from_numpy(x_dev).to(device)).argmax(1).cpu().numpy()
-        score = f1_score(y_dev, predictions, average="macro", zero_division=0)
-        print(f"epoch={epoch + 1:03d} dev_macro_f1={score:.4f}")
-        if score > best_score:
-            best_score = score
-            best_state = {key: value.detach().cpu() for key, value in model.state_dict().items()}
-            stale = 0
+            opt.step()
+        score = mf1(y[dv], predict(model, Xdv))
+        if score > best:
+            best, wait, state = score, 0, copy.deepcopy(model.state_dict())
         else:
-            stale += 1
-            if stale >= args.patience:
-                break
+            wait += 1
+        if wait >= patience:
+            break
+    model.load_state_dict(state)
 
-    args.output.parent.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for s in sp["test"]:
+        if ds == "realdisp" and s == 7:
+            continue
+        i = np.flatnonzero(sub == s)
+        clean = mf1(y[i], predict(model, norm(X[i])))
+        rot = np.mean(
+            [
+                mf1(
+                    y[i],
+                    predict(
+                        model, norm(rotate(X[i], torch.full((len(i),), r, device=dev_)))
+                    ),
+                )
+                for r in range(1, 24)
+            ]
+        )
+        rows.append(
+            dict(
+                ds=ds,
+                fold=fold,
+                seed=seed,
+                kind=kind,
+                subject=s,
+                clean=clean,
+                rotated=rot,
+                dev=best,
+            )
+        )
     torch.save(
-        {
-            "model_state": best_state,
-            "variant": args.variant,
-            "dataset": args.dataset,
-            "fold": args.fold,
-            "seed": args.seed,
-            "mean": mean,
-            "std": std,
-            "dev_macro_f1": best_score,
-        },
-        args.output,
+        dict(state=state, mean=mean.cpu(), std=std.cpu(), n=n, rows=rows), output
     )
+    return rows
 
 
 if __name__ == "__main__":
-    main()
+    a = parse_args()
+    print(
+        train(
+            a.dataset,
+            a.fold,
+            a.seed,
+            a.variant,
+            a.data,
+            json.loads(a.folds.read_text()),
+            a.output,
+            a.epochs,
+            a.patience,
+        )
+    )

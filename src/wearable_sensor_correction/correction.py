@@ -4,21 +4,10 @@ from dataclasses import dataclass
 
 import numpy as np
 
-try:
-    from scipy.optimize import nnls as _scipy_nnls
-except ImportError:  # Lightweight fallback for structural checks before setup.
-    _scipy_nnls = None
+from scipy.optimize import nnls
 
 from .rotations import proper_axis_rotations
 from .summaries import moment_summary, transform_summary
-
-
-def _nnls(matrix: np.ndarray, vector: np.ndarray) -> tuple[np.ndarray, float]:
-    if _scipy_nnls is not None:
-        return _scipy_nnls(matrix, vector)
-    solution = np.maximum(np.linalg.lstsq(matrix, vector, rcond=None)[0], 0.0)
-    residual = matrix @ solution - vector
-    return solution, float(np.linalg.norm(residual))
 
 
 @dataclass(frozen=True)
@@ -54,13 +43,13 @@ def fit_mixture(
     vector = target / scale
     matrix = np.vstack((matrix, np.full((1, references.shape[1]), sum_penalty)))
     vector = np.append(vector, sum_penalty)
-    proportions, _ = _nnls(matrix, vector)
+    proportions, _ = nnls(matrix, vector, maxiter=5000)
     if proportions.sum() == 0:
-        proportions[:] = 1.0 / len(proportions)
+        raise ValueError("Zero mixture mass")
     else:
         proportions /= proportions.sum()
-    residual = (target - references @ proportions) / scale
-    return proportions, float(residual @ residual)
+    residual = vector[:-1] - matrix[:-1] @ proportions
+    return proportions, float((residual**2).sum())
 
 
 def _costs(summary: np.ndarray, references: np.ndarray, scales: np.ndarray):
@@ -81,36 +70,38 @@ def search_correction(
     scales: np.ndarray,
     thresholds: CorrectionThresholds = CorrectionThresholds(),
 ) -> CorrectionDecision:
-    rotations, fit_results = _costs(moment_summary(fit_windows), references, scales)
-    ordered = np.argsort([item[0] for item in fit_results])
-    best_index, second_index = int(ordered[0]), int(ordered[1])
-    best_cost, proportions = fit_results[best_index]
-    identity_cost = fit_results[0][0]
+    rotations = proper_axis_rotations()
+    try:
+        _, results = _costs(moment_summary(fit_windows), references, scales)
+        costs = np.array([item[0] for item in results])
+        best, improvement, gap = rank_candidates(costs)
+        summary = moment_summary(verify_windows)
+        _, v0 = fit_mixture(summary, references, scales)
+        _, v1 = fit_mixture(
+            transform_summary(summary, rotations[best]), references, scales
+        )
+        accepted = bool(
+            best
+            and improvement >= thresholds.minimum_relative_improvement
+            and gap >= thresholds.minimum_separation
+            and (v0 - v1) / (v0 + 1e-12) >= thresholds.minimum_verification_improvement
+            and costs[best] <= thresholds.maximum_mismatch
+        )
+        selected = best if accepted else 0
+        return CorrectionDecision(
+            rotations[selected], selected, accepted, costs[best], v1, results[best][1]
+        )
+    except Exception:
+        # The final notebook keeps the original axes on any failed fit.
+        return CorrectionDecision(
+            rotations[0], 0, False, np.inf, np.inf, np.full(references.shape[1], np.nan)
+        )
 
-    verify_summary = moment_summary(verify_windows)
-    _, verify_candidate = fit_mixture(
-        transform_summary(verify_summary, rotations[best_index]), references, scales
-    )
-    _, verify_identity = fit_mixture(verify_summary, references, scales)
 
-    relative_fit = (identity_cost - best_cost) / max(identity_cost, 1e-12)
-    separation = (fit_results[second_index][0] - best_cost) / max(
-        fit_results[second_index][0], 1e-12
-    )
-    relative_verify = (verify_identity - verify_candidate) / max(verify_identity, 1e-12)
-    accepted = bool(
-        best_index != 0
-        and relative_fit >= thresholds.minimum_relative_improvement
-        and separation >= thresholds.minimum_separation
-        and relative_verify >= thresholds.minimum_verification_improvement
-        and verify_candidate <= thresholds.maximum_mismatch
-    )
-    selected = best_index if accepted else 0
-    return CorrectionDecision(
-        rotation=rotations[selected],
-        candidate_index=selected,
-        accepted=accepted,
-        fit_cost=best_cost,
-        verification_cost=verify_candidate,
-        proportions=proportions,
-    )
+def rank_candidates(costs):
+    """Ambiguous minima fall back to identity, even if identity is not tied."""
+    near = np.flatnonzero(costs <= costs.min() * (1 + 1e-6) + 1e-10)
+    best = int(near[0]) if len(near) == 1 else 0
+    first, second = np.sort(costs)[:2]
+    denom = costs[0] + 1e-12
+    return best, (costs[0] - costs[best]) / denom, (second - first) / denom

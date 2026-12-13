@@ -13,9 +13,9 @@ def moment_summary(windows: np.ndarray) -> np.ndarray:
     values = np.asarray(windows, dtype=float)
     if values.shape[-1] != 6:
         raise ValueError("Expected six sensor channels")
-    flat = values.reshape(-1, 6)
-    mean = flat.mean(axis=0)
-    second = flat.T @ flat / len(flat)
+    values = values.reshape(-1, values.shape[-2], 6)
+    mean = values.mean(1).mean(0)
+    second = (np.einsum("nti,ntj->nij", values, values) / values.shape[1]).mean(0)
     return np.concatenate((mean, second[UPPER_TRIANGLE]))
 
 

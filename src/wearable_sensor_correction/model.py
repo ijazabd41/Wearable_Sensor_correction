@@ -1,68 +1,80 @@
-from __future__ import annotations
+"""Kernel-9 model and feature order from DeepLearningProject.ipynb."""
 
 import numpy as np
-
-try:
-    import torch
-    from torch import nn
-except ImportError:  # Core geometry can be checked before the ML extras are installed.
-    torch = None
-    nn = None
-
-from .rotations import apply_rotation, proper_axis_rotations
+import torch
+from torch import nn
+from sklearn.metrics import f1_score
+from .rotations import proper_axis_rotations, apply_rotation
+from functools import lru_cache
 
 
-def invariant_features(windows: np.ndarray, lags: tuple[int, int, int]) -> np.ndarray:
-    """Build two magnitudes and six lagged dot products per time step."""
-    values = np.asarray(windows, dtype=np.float32)
-    if values.ndim != 3 or values.shape[-1] != 6:
-        raise ValueError("windows must have shape (n, time, 6)")
-    acceleration, gyroscope = values[..., :3], values[..., 3:]
-    features = [
-        np.linalg.norm(acceleration, axis=-1),
-        np.linalg.norm(gyroscope, axis=-1),
-    ]
-    for vectors in (acceleration, gyroscope):
-        for lag in lags:
-            dots = np.zeros(values.shape[:2], dtype=np.float32)
-            dots[:, lag:] = np.sum(vectors[:, lag:] * vectors[:, :-lag], axis=-1)
-            features.append(dots)
-    return np.stack(features, axis=-1)
+@lru_cache(None)
+def rotations(device):
+    return torch.tensor(proper_axis_rotations(), dtype=torch.float32, device=device)
 
 
-if nn is not None:
-    class ActivityCNN(nn.Module):
-        """Kernel-9 1D CNN described in the report."""
-
-        def __init__(self, input_channels: int, classes: int, kernel_size: int = 9):
-            super().__init__()
-            padding = kernel_size // 2
-            self.features = nn.Sequential(
-                nn.Conv1d(input_channels, 32, kernel_size, padding=padding),
-                nn.BatchNorm1d(32),
-                nn.ReLU(),
-                nn.MaxPool1d(2),
-                nn.Conv1d(32, 64, kernel_size, padding=padding),
-                nn.BatchNorm1d(64),
-                nn.ReLU(),
-                nn.MaxPool1d(2),
-                nn.Conv1d(64, 128, kernel_size, padding=padding),
-                nn.BatchNorm1d(128),
-                nn.ReLU(),
-                nn.AdaptiveAvgPool1d(1),
-            )
-            self.classifier = nn.Linear(128, classes)
-
-        def forward(self, values):
-            encoded = self.features(values.transpose(1, 2)).squeeze(-1)
-            return self.classifier(encoded)
-else:
-    class ActivityCNN:  # pragma: no cover - exercised only before dependency setup.
-        def __init__(self, *args, **kwargs):
-            raise ImportError("PyTorch is required to construct ActivityCNN")
+def rotate(x, idx):  # x: (N,T,6), idx: (N,)
+    M = rotations(x.device)[idx]
+    return torch.cat(
+        [x[..., :3] @ M.transpose(1, 2), x[..., 3:] @ M.transpose(1, 2)], -1
+    )
 
 
-def random_rotation_augmentation(windows: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+def invariant(x, lags):
+    a, g = x[..., :3], x[..., 3:]
+    m = max(lags)
+    f = [a.norm(dim=-1)[:, m:], g.norm(dim=-1)[:, m:]]
+    for l in lags:
+        for v in (a, g):
+            f.append((v[:, m:] * v[:, m - l : -l]).sum(-1))
+    return torch.stack(f, -1)
+
+
+def block(i, o):
+    return nn.Sequential(nn.Conv1d(i, o, 9, padding=4), nn.BatchNorm1d(o), nn.ReLU())
+
+
+class CNN(nn.Module):
+    def __init__(self, ch, n):
+        super().__init__()
+        self.f = nn.Sequential(
+            block(ch, 32),
+            nn.MaxPool1d(2),
+            block(32, 64),
+            nn.MaxPool1d(2),
+            block(64, 128),
+            nn.AdaptiveAvgPool1d(1),
+        )
+        self.h = nn.Linear(128, n)
+
+    def forward(self, x):
+        return self.h(self.f(x.transpose(1, 2)).squeeze(-1))
+
+
+@torch.no_grad()
+def predict(model, x):
+    model.eval()
+    return torch.cat([model(b) for b in x.split(512)]).argmax(1).cpu().numpy()
+
+
+def mf1(y, p):
+    return f1_score(y, p, labels=np.unique(y), average="macro", zero_division=0)
+
+
+class ActivityCNN(CNN):
+    def __init__(self, input_channels, classes, kernel_size=9):
+        if kernel_size != 9:
+            raise ValueError("Notebook checkpoints use kernel size 9")
+        super().__init__(input_channels, classes)
+
+
+def invariant_features(windows, lags):
+    return invariant(torch.as_tensor(windows, dtype=torch.float32), lags).numpy()
+
+
+def random_rotation_augmentation(
+    windows: np.ndarray, rng: np.random.Generator
+) -> np.ndarray:
     rotations = proper_axis_rotations()
     output = np.empty_like(windows)
     for index, window in enumerate(windows):
